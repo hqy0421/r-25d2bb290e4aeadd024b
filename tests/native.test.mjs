@@ -4,14 +4,15 @@ import { inflateSync } from 'node:zlib';
 import { readdir, readFile } from 'node:fs/promises';
 import { renderMap } from '../imaging/raster.mjs';
 import { encodePng } from '../imaging/png.mjs';
-import { indexCatalog, rescueOrder, sourceSet, identifySource, variantUrl } from '../plan/catalog.mjs';
+import { indexCatalog, rescueOrder, sourceSet, identifySource, variantUrl, chooseResponsiveVariant } from '../plan/catalog.mjs';
 import { backingSize, fitCrop } from '../plan/layout.mjs';
 import { createPlan, defaults, normalizeSettings, readQuery, settingsQuery } from '../plan/settings.mjs';
 import { editionEnvelope } from '../plan/envelope.mjs';
 import { DecodePool } from '../decode/pool.mjs';
-import { resolvePlate } from '../decode/flight.mjs';
+import { buildShareGroups, resolvePlate, resolveSharedPlate } from '../decode/flight.mjs';
+import { CandidateHub } from '../decode/share.mjs';
 import { Edition } from '../stage/edition.mjs';
-import { proofGeometry } from '../stage/proof.mjs';
+import { proofGeometry, proofSlots } from '../stage/proof.mjs';
 import { paperPixels, proofSources } from '../stage/paper.mjs';
 import { RunLedger, orderedEvents } from '../measure/ledger.mjs';
 import { unionDuration, summarizeRun } from '../measure/cost.mjs';
@@ -239,4 +240,223 @@ test('local web endpoint exposes actual image response and matching per-run rece
   } finally {
     await desk.close();
   }
+});
+
+const proof700 = createPlan(
+  { spread: 'proof', lead: 'estuary', line: 'clear', parallel: 2, width: 700 },
+  catalog, 1260, 2, 'share-proof-700'
+);
+const proof352 = createPlan(
+  { spread: 'proof', lead: 'estuary', line: 'clear', parallel: 2, width: 352 },
+  catalog, 1260, 2, 'share-proof-352'
+);
+
+test('responsive choice uses each slot width and groups only identical candidate paths', () => {
+  const estuary = catalog.get('estuary').variants;
+  assert.equal(chooseResponsiveVariant(estuary, 700, 2).width, 960);
+  assert.equal(chooseResponsiveVariant(estuary, 346, 2).width, 960);
+  assert.equal(chooseResponsiveVariant(estuary, 172, 2).width, 384);
+  assert.equal(chooseResponsiveVariant(estuary, 352, 1).width, 384);
+  const groups = buildShareGroups(proof700);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].key, '/plates/estuary-960.png');
+  assert.equal(groups[0].variant.width, 960);
+  assert.deepEqual(groups[0].members.map(slot => slot.key), ['full', 'detail']);
+  // 版宽 352 / DPR2：主图要 960，小样只要 384，不得归组、不得让主图误用低档。
+  assert.deepEqual(buildShareGroups(proof352), []);
+  assert.deepEqual(
+    proof352.slots.map(slot => [slot.key, chooseResponsiveVariant(slot.asset.variants, slot.w, proof352.density).width]),
+    [['full', 960], ['detail', 384], ['key', 384]]
+  );
+  // detail 与 key 同为 384w 但分属河口与台地，候选路径不同，也不能共享。
+  const sameWidthDifferentScene = proof352.slots
+    .filter(slot => slot.key !== 'full')
+    .map(slot => chooseResponsiveVariant(slot.asset.variants, slot.w, proof352.density).path);
+  assert.notEqual(sameWidthDifferentScene[0], sameWidthDifferentScene[1]);
+});
+
+test('candidate hub runs the factory once and replays the settled result', async () => {
+  const hub = new CandidateHub();
+  let calls = 0;
+  const factory = () => new Promise(resolve => {
+    calls += 1;
+    setTimeout(() => resolve({ decoded: true, calls }), 10);
+  });
+  const [first, second] = await Promise.all([hub.load('k', factory), hub.load('k', factory)]);
+  assert.equal(calls, 1);
+  assert.equal(first, second);
+  const third = await hub.load('k', factory);
+  assert.equal(calls, 1);
+  assert.equal(third, first);
+  assert.equal(hub.size, 1);
+});
+
+function fakePlateRequest(options = {}) {
+  const calls = [];
+  return {
+    calls,
+    async request(slot, variants, attempt, signal, notify) {
+      const variant = variants[0];
+      const sharedTicket = typeof slot.ticket?.slot === 'string' && slot.ticket.slot.startsWith('shared-');
+      calls.push({
+        slot: slot.key ?? slot.ticket?.slot,
+        path: variant.path,
+        attempt,
+        sharedTicket
+      });
+      const base = 'http://127.0.0.1:4179';
+      const currentSrc = base + variant.path
+        + '?run=' + slot.ticket.run + '&slot=' + slot.ticket.slot + '&line=' + slot.ticket.line + '&try=' + attempt;
+      if (attempt === 0 && sharedTicket && options.failShared) {
+        const sample = {
+          attempt, responsive: true, currentSrc, started: 1, called: 2, loadedAt: 3,
+          decoded: 4, ended: 4, outcome: 'unavailable', width: variant.width, reason: 'Error'
+        };
+        notify(sample);
+        return { image: null, variant, sample };
+      }
+      const ok = options.successWidth ? variant.width === options.successWidth : true;
+      const image = ok ? { id: variant.path + '#' + attempt } : null;
+      const sample = {
+        attempt, responsive: attempt === 0, currentSrc, started: 1, called: 2, loadedAt: 3,
+        decoded: 5, ended: 5, outcome: ok ? 'decoded' : 'unavailable', width: variant.width,
+        naturalWidth: ok ? variant.width : null, naturalHeight: ok ? variant.height : null
+      };
+      notify(sample);
+      return { image, variant, sample };
+    }
+  };
+}
+
+test('shared group fetches and decodes the common candidate once for both cells', async () => {
+  const group = buildShareGroups(proof700)[0];
+  const hub = new CandidateHub();
+  const fake = fakePlateRequest();
+  const sharedEvents = [];
+  const attemptEvents = [];
+  const observer = {
+    shared: (group, sample) => sharedEvents.push({ group: group.key, outcome: sample.outcome, width: sample.width }),
+    attempt: (slot, sample) => attemptEvents.push({ slot: slot.key, outcome: sample.outcome })
+  };
+  const signal = new AbortController().signal;
+  const [full, detail] = await Promise.all([
+    resolveSharedPlate(proof700.slots[0], group, hub, signal, observer, fake.request),
+    resolveSharedPlate(proof700.slots[1], group, hub, signal, observer, fake.request)
+  ]);
+  const sharedCalls = fake.calls.filter(call => call.sharedTicket);
+  assert.equal(sharedCalls.length, 1);
+  assert.deepEqual(sharedCalls[0], { slot: 'shared-estuary-960', path: '/plates/estuary-960.png', attempt: 0, sharedTicket: true });
+  assert.equal(fake.calls.length, 1);
+  assert.equal(full.image, detail.image);
+  assert.equal(full.variant.path, '/plates/estuary-960.png');
+  assert.equal(detail.variant.path, '/plates/estuary-960.png');
+  assert.equal(sharedEvents.length, 1);
+  assert.deepEqual(sharedEvents[0], { group: group.key, outcome: 'decoded', width: 960 });
+  assert.equal(attemptEvents.length, 0);
+  // 串行（parallel=1 式）再次取得同一组结果也不会重复取解。
+  const sequential = await resolveSharedPlate(proof700.slots[0], group, hub, signal, observer, fake.request);
+  assert.equal(fake.calls.length, 1);
+  assert.equal(sequential.image, full.image);
+});
+
+test('failed shared candidate lets each cell run its own size-ordered fallback chain', async () => {
+  const group = buildShareGroups(proof700)[0];
+  const hub = new CandidateHub();
+  const fake = fakePlateRequest({ failShared: true, successWidth: 192 });
+  const sharedEvents = [];
+  const attemptEvents = [];
+  const observer = {
+    shared: (group, sample) => sharedEvents.push(sample.outcome),
+    attempt: (slot, sample) => attemptEvents.push({ slot: slot.key, path: sample.currentSrc.split('?')[0], outcome: sample.outcome })
+  };
+  const signal = new AbortController().signal;
+  const [full, detail] = await Promise.all([
+    resolveSharedPlate(proof700.slots[0], group, hub, signal, observer, fake.request),
+    resolveSharedPlate(proof700.slots[1], group, hub, signal, observer, fake.request)
+  ]);
+  assert.deepEqual(sharedEvents, ['unavailable']);
+  const bySlot = key => fake.calls.filter(call => call.slot === key).map(call => call.path);
+  // full 的 target=1400、detail 的 target=692；各自按 rescueOrder 从大到小试到 192。
+  assert.deepEqual(bySlot('full'), ['/plates/estuary-640.png', '/plates/estuary-384.png', '/plates/estuary-192.png']);
+  assert.deepEqual(bySlot('detail'), ['/plates/estuary-640.png', '/plates/estuary-384.png', '/plates/estuary-192.png']);
+  assert.equal(full.image && full.variant.width, 192);
+  assert.equal(detail.image && detail.variant.width, 192);
+  assert.equal(attemptEvents.filter(event => event.outcome === 'decoded').length, 2);
+  assert.ok(attemptEvents.every(event => event.slot === 'full' || event.slot === 'detail'));
+});
+
+test('proof sheet cuts contain the required plate and its same-scene companion', () => {
+  assert.deepEqual(proofSlots(proof700).map(slot => slot.key), ['full', 'detail']);
+  const geometry = proofGeometry(proof700);
+  assert.equal(geometry.width, 1400);
+  assert.equal(geometry.height, 1348);
+  assert.deepEqual(geometry.cuts.map(cut => cut.key), ['full', 'detail']);
+  assert.equal(geometry.cuts[1].width, 692);
+  assert.equal(geometry.cuts[1].height, 576);
+  // 既有封面版式没有同场景伴生格时，切格仍只有两个必需位。
+  const featurePlan = createPlan(defaults, catalog, 400, 1.25, 'feature-cuts');
+  assert.deepEqual(proofSlots(featurePlan).map(slot => slot.key), ['lead', 'inset']);
+  assert.equal(proofGeometry(featurePlan).cuts.length, 2);
+});
+
+test('summary and transfer breakdown count a shared delivery once and attribute it to both cells', () => {
+  const run = 'share-cost';
+  const planShare = createPlan(
+    { spread: 'proof', lead: 'estuary', line: 'clear', parallel: 2, width: 700 },
+    catalog, 1260, 2, run
+  );
+  const edition = new Edition(planShare);
+  for (const key of ['full', 'detail']) edition.admit(key);
+  const sharedUrl = origin + '/plates/estuary-960.png?run=' + run
+    + '&slot=shared-estuary-960&line=clear&try=0';
+  const sharedSample = {
+    attempt: 0, responsive: true, currentSrc: sharedUrl,
+    started: 1010, called: 1012, loadedAt: 1020, decoded: 1040, ended: 1040,
+    outcome: 'decoded', width: 960, naturalWidth: 960, naturalHeight: 600
+  };
+  const ledger = new RunLedger(run, () => 1000);
+  ledger.attemptShared(sharedSample, ['full', 'detail'], '/plates/estuary-960.png');
+  const receiptFor = (key, at, raster) => ({
+    run, key, scene: 'estuary', path: '/plates/estuary-960.png', digest: 'fp',
+    currentSrc: sharedUrl, width: 960, height: 600,
+    rasterWidth: raster.width, rasterHeight: raster.height,
+    naturalWidth: 960, naturalHeight: 600,
+    crop: { x: 0, y: 0, w: 960, h: 520 }, at
+  });
+  edition.commit(receiptFor('full', 1050, { width: 1400, height: 756 }));
+  edition.commit(receiptFor('detail', 1052, { width: 692, height: 576 }));
+  const resources = resourceRows([{
+    name: sharedUrl, startTime: 1012, requestStart: 1013, responseStart: 1018, responseEnd: 1040,
+    transferSize: 590600, encodedBodySize: 590492
+  }], origin, run);
+  const receipts = [{
+    path: '/plates/estuary-960.png', slot: 'shared-estuary-960', attempt: '0',
+    status: 200, written: 590492, outcome: 'sent'
+  }];
+  const editionSnapshot = edition.snapshot();
+  const summary = summarizeRun(editionSnapshot, ledger.snapshot(), resources, receipts, null);
+  assert.equal(summary.sharedGroups, 1);
+  assert.equal(summary.attempts, 1);
+  assert.equal(summary.transfers, 590600);
+  assert.equal(summary.bodyBytes, 590492);
+  assert.equal(summary.avoidedBytes, 590600);
+  assert.equal(summary.avoidedDecodes, 1);
+  assert.equal(summary.unmatched, 0);
+  for (const key of ['full', 'detail']) {
+    const slot = summary.slots.find(item => item.key === key);
+    assert.equal(slot.wireBytes, 590600);
+    assert.equal(slot.sharedBytes, 590600);
+    assert.equal(slot.shared.length, 1);
+    assert.equal(slot.decodeWait, 28);
+    assert.equal(slot.afterResponse, 0);
+  }
+  const breakdown = transferBreakdown({ resources, receipts, edition: editionSnapshot, summary });
+  assert.deepEqual(breakdown.classes.map(row => row.kind), ['printed']);
+  assert.equal(breakdown.classes[0].deliveries, 1);
+  const estuary = breakdown.scenes.find(scene => scene.scene === 'estuary');
+  assert.equal(estuary.slots.length, 1);
+  assert.equal(estuary.slots[0].kind, 'full+detail · 共享');
+  assert.equal(estuary.slots[0].deliveries, 1);
+  assert.equal(estuary.slots[0].receiptBytes, 590492);
+  assert.equal(estuary.slots[0].browserBytes, 590600);
 });

@@ -1,5 +1,6 @@
 import { DecodePool } from '../decode/pool.mjs';
-import { dispatchSlots } from '../decode/flight.mjs';
+import { buildShareGroups, dispatchSlots } from '../decode/flight.mjs';
+import { CandidateHub } from '../decode/share.mjs';
 import { Edition } from './edition.mjs';
 import { PressBoard } from './board.mjs';
 import { RunLedger, frameBoundary } from '../measure/ledger.mjs';
@@ -11,6 +12,8 @@ export class PrintRun {
   #frames = null;
   #resources;
   #update;
+  #hub = new CandidateHub();
+  #groups;
 
   constructor(plan, host, update) {
     this.plan = plan;
@@ -18,6 +21,7 @@ export class PrintRun {
     this.ledger = new RunLedger(plan.run);
     this.pool = new DecodePool(plan.settings.parallel);
     this.board = new PressBoard(host, plan);
+    this.#groups = buildShareGroups(plan);
     this.#resources = new ResourceWindow(plan.run);
     this.#update = update;
     this.report = null;
@@ -64,10 +68,16 @@ export class PrintRun {
       attempt: (slot, sample) => {
         this.edition.recordAttempt(slot.key);
         this.ledger.attempt(slot, sample);
+      },
+      shared: (group, sample) => {
+        for (const member of group.members) this.edition.recordAttempt(member.key);
+        this.ledger.attemptShared(sample, group.members.map(member => member.key), group.key);
+        this.#update(this);
       }
     };
     const settled = await dispatchSlots(this.plan, this.pool, signal, observer,
-      (slot, result) => this.#consume(slot, result));
+      (slot, result) => this.#consume(slot, result),
+      { hub: this.#hub, groups: this.#groups });
     const resources = this.#resources.close();
     const failure = settled.find(item => item.status === 'rejected' && item.reason?.name !== 'AbortError');
     if (failure) throw failure.reason;

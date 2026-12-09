@@ -1,4 +1,5 @@
 import { unionDuration } from './cost.mjs';
+import { attemptsForSlot } from './ledger.mjs';
 
 function clip(start, end, lo, hi) {
   const a = Math.max(start, lo);
@@ -46,8 +47,13 @@ export function occupiedByAttempt(attempt, resources) {
 }
 
 function bottleneckCandidate(slot, report) {
-  const intervals = report.ledger.attempts.filter(row => row.slot === slot.key);
-  const slotRows = report.resources.filter(row => row.slot === slot.key);
+  const intervals = attemptsForSlot(report.ledger, slot.key);
+  const sharedNames = new Set(
+    (report.summary?.sharing ?? [])
+      .filter(group => group.participants.includes(slot.key))
+      .map(group => group.currentSrc)
+  );
+  const slotRows = report.resources.filter(row => row.slot === slot.key || sharedNames.has(row.name));
   const queue = report.ledger.queues.find(row => row.key === slot.key);
   const attempts = intervals.map(attempt => occupiedByAttempt(attempt, slotRows));
   const retry = intervals.filter(row => row.outcome === 'unavailable');

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as wait } from 'node:timers/promises';
@@ -172,7 +172,40 @@ try {
     assert.ok(current, 'at least one measured PNG transfer');
     const run = new URL(current.name).searchParams.get('run');
     const receipts = await (await fetch(desk.url + '/api/receipts?run=' + run)).json();
-    return { ...page, receipts };
+    return { ...page, receipts, run };
+  }
+
+  async function sharingViewSnapshot() {
+    return evaluate(() => {
+      const panel = Array.from(document.querySelectorAll('#results details'))
+        .find(details => details.querySelector('summary').textContent === '共享取图与解码');
+      const readTable = title => {
+        const details = Array.from(document.querySelectorAll('#results details'))
+          .find(item => item.querySelector('summary').textContent === title);
+        return details ? Array.from(details.querySelectorAll('tbody tr'),
+          row => Array.from(row.cells, cell => cell.textContent)) : [];
+      };
+      return {
+        panelOpen: Boolean(panel?.open),
+        sharingRows: panel ? Array.from(panel.querySelectorAll('tbody tr'),
+          row => Array.from(row.cells, cell => cell.textContent)) : [],
+        metrics: Array.from(document.querySelectorAll('#results .metric')).map(card => ({
+          label: card.querySelector('.metric-label')?.textContent ?? '',
+          value: card.querySelector('.metric-value')?.textContent ?? ''
+        })),
+        decodeRows: readTable('原生候选与解码'),
+        transferRows: readTable('浏览器资源与回环交付')
+      };
+    });
+  }
+
+  async function waitForProofFile(runId) {
+    const name = 'image-proof-' + runId + '.png';
+    return until(async () => {
+      const files = await readdir(temporary);
+      if (!files.includes(name)) return null;
+      return readFile(join(temporary, name));
+    }, 'proof PNG ' + name);
   }
 
   const evidence = { browser: version.Browser, userAgent: version['User-Agent'], executable: chrome, cases: {} };
@@ -260,10 +293,123 @@ try {
   assert.ok(sameScene.slots[0].width > sameScene.slots[1].width);
   evidence.cases.sameScene = sameScene;
 
+  // 同景校样 w700 / DPR2：full(700px) 与 detail(346px) 的浏览器首选都落在
+  // estuary-960（阈值 1400/692 均超过 640），必须只取一次、只解一次；
+  // 两格仍按各自比例裁切，画板与保存的 PNG 都包含整幅和同景小样。
+  // 第三格 key 同为 346px 但属于 mesa 场景，选 mesa-960，路径不同故不参与共享。
+  await start('clear', 700, 2, 'proof');
+  const sharedClear = await readRun('clear');
+  assert.ok(sharedClear.save, 'shared clear proof can save PNG');
+  assert.equal(sharedClear.slots.length, 3, 'proof spread mounts full/detail/key figures');
+  const [sharedFull, sharedDetail, sharedKey] = sharedClear.slots;
+  assert.match(sharedFull.caption, /整幅 · 潮汐河口 \/ 960w$/);
+  assert.match(sharedDetail.caption, /同景小样 · 潮汐河口 \/ 960w$/);
+  assert.match(sharedKey.caption, /参照图 · 沉积台地 \/ 960w$/);
+  assert.deepEqual([sharedFull.width, sharedFull.height], [1400, 756]);
+  assert.deepEqual([sharedDetail.width, sharedDetail.height], [692, 576]);
+  assert.deepEqual([sharedKey.width, sharedKey.height], [692, 576]);
+  assert.ok([sharedFull, sharedDetail, sharedKey].every(figure => figure.pixel[3] === 255),
+    'every proof cell canvas is fully painted');
+
+  const shared960Rows = sharedClear.rows.filter(
+    row => new URL(row.name).pathname === '/plates/estuary-960.png');
+  assert.equal(shared960Rows.length, 1, 'exactly one physical estuary-960 resource timing row');
+  const sharedUrl = new URL(shared960Rows[0].name);
+  assert.equal(sharedUrl.searchParams.get('slot'), 'shared-estuary-960');
+  assert.equal(sharedUrl.searchParams.get('try'), '0');
+  const sharedRun = sharedUrl.searchParams.get('run');
+  const clearRunReceipts = sharedClear.receipts.filter(row => row.run === sharedRun);
+  const sharedReceipts = clearRunReceipts.filter(row => row.slot === 'shared-estuary-960');
+  assert.equal(sharedReceipts.length, 1, 'one journal receipt for the shared candidate');
+  assert.equal(sharedReceipts[0].status, 200);
+  assert.ok(clearRunReceipts.some(row =>
+    row.slot === 'key' && row.path === '/plates/mesa-960.png' && row.status === 200),
+    'the different-scene reference cell keeps its own scene candidate');
+  assert.ok(!clearRunReceipts.some(row => row.slot === 'full' || row.slot === 'detail'),
+    'successful shared candidate must not emit per-cell requests');
+
+  const sharedClearUI = await sharingViewSnapshot();
+  assert.ok(sharedClearUI.panelOpen, 'sharing panel is rendered and expanded');
+  const sharingRow = sharedClearUI.sharingRows.find(cells => cells[0] === 'estuary-960.png');
+  assert.ok(sharingRow, 'sharing table lists the common candidate');
+  assert.equal(sharingRow[1], 'full + detail');
+  assert.match(sharingRow[2], /一次取图并解码/);
+  assert.ok(sharedClearUI.metrics.some(card => card.label === '共享少传' && /B|KiB|MiB/.test(card.value)),
+    'run metrics expose avoided transfer');
+  assert.ok(sharedClearUI.decodeRows.some(cells =>
+    cells[0] === 'full+detail' && cells[1] === 'srcset · 共享' && cells[6] === 'decoded'),
+    'decode table attributes the single shared decode to both cells');
+  assert.ok(sharedClearUI.transferRows.some(cells =>
+    cells[0] === 'full+detail 共享' && cells[1] === 'estuary-960.png'),
+    'transfer table labels the single shared delivery');
+  evidence.cases.sharedClear700 = { ...sharedClear, ui: sharedClearUI };
+
+  await send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: temporary });
+  await evaluate(() => document.getElementById('proof').click());
+  const sharedProofPng = await waitForProofFile(sharedRun);
+  assert.equal(sharedProofPng.readUInt32BE(16), 1400, 'shared proof PNG width covers both cuts');
+  assert.equal(sharedProofPng.readUInt32BE(20), 1348, 'shared proof PNG height covers full + detail rows');
+  evidence.sharedProof = { width: 1400, height: 1348, bytes: sharedProofPng.length };
+
+  // 同一共同候选在 shelf 线路上 960 档 404：共享请求只失败记录一次，
+  // 随后 full 与 detail 各自按自身 target 走 640→384→192 后备链并正常落图。
+  await start('shelf', 700, 2, 'proof');
+  const sharedShelf = await readRun('shelf');
+  assert.ok(sharedShelf.save, 'shelf proof still saves after per-cell fallbacks');
+  const [shelfFull, shelfDetail, shelfKey] = sharedShelf.slots;
+  assert.match(shelfFull.caption, /整幅 · 潮汐河口 \/ 192w$/);
+  assert.match(shelfDetail.caption, /同景小样 · 潮汐河口 \/ 192w$/);
+  assert.match(shelfKey.caption, /参照图 · 沉积台地 \/ 960w$/);
+  assert.deepEqual([shelfKey.width, shelfKey.height], [692, 576]);
+  assert.ok([shelfFull, shelfDetail, shelfKey].every(figure => figure.pixel[3] === 255),
+    'fallback cells are fully painted');
+
+  const shelfReceipts = sharedShelf.receipts;
+  const receiptsFor = (slot, path, status) =>
+    shelfReceipts.filter(row => row.slot === slot && row.path === path && row.status === status);
+  assert.equal(receiptsFor('shared-estuary-960', '/plates/estuary-960.png', 404).length, 1,
+    'shared common candidate fails exactly once');
+  for (const slot of ['full', 'detail']) {
+    assert.equal(receiptsFor(slot, '/plates/estuary-640.png', 404).length, 1, slot + ' tries 640');
+    assert.equal(receiptsFor(slot, '/plates/estuary-384.png', 404).length, 1, slot + ' tries 384');
+    const landed = receiptsFor(slot, '/plates/estuary-192.png', 200);
+    assert.equal(landed.length, 1, slot + ' lands on its own 192 fallback');
+    assert.equal(Number(landed[0].attempt), 3, slot + ' fallback attempt ticket numbering');
+  }
+  assert.ok(shelfReceipts.some(row =>
+    row.slot === 'key' && row.path === '/plates/mesa-960.png' && row.status === 200),
+    'reference cell on another scene is unaffected by the estuary shelf');
+  const estuaryResourceRows = sharedShelf.rows.filter(
+    row => new URL(row.name).pathname.startsWith('/plates/estuary-'));
+  assert.equal(estuaryResourceRows.length, 7, 'one shared 960 plus three rescues per cell');
+
+  const shelfUI = await sharingViewSnapshot();
+  assert.ok(shelfUI.panelOpen);
+  const shelfSharingRow = shelfUI.sharingRows.find(cells => cells[0] === 'estuary-960.png');
+  assert.ok(shelfSharingRow, 'sharing panel records the failed common candidate');
+  assert.equal(shelfSharingRow[1], 'full + detail');
+  assert.match(shelfSharingRow[2], /共同候选未取得/);
+  assert.ok(shelfUI.decodeRows.some(cells =>
+    cells[0] === 'full+detail' && cells[1] === 'srcset · 共享' && cells[6] === 'unavailable'),
+    'one shared failure row attributed to both cells');
+  assert.ok(shelfUI.decodeRows.some(cells =>
+    cells[0] === 'full' && cells[2] === 'estuary-192.png' && cells[6] === 'decoded'),
+    'full has its own decoded fallback row');
+  assert.ok(shelfUI.decodeRows.some(cells =>
+    cells[0] === 'detail' && cells[2] === 'estuary-192.png' && cells[6] === 'decoded'),
+    'detail has its own decoded fallback row');
+  evidence.cases.sharedShelf700 = { ...sharedShelf, ui: shelfUI };
+
+  await evaluate(() => document.getElementById('proof').click());
+  const shelfProofPng = await waitForProofFile(sharedShelf.run);
+  assert.equal(shelfProofPng.readUInt32BE(16), 1400);
+  assert.equal(shelfProofPng.readUInt32BE(20), 1348, 'fallback proof PNG still contains both cells');
+  evidence.shelfProof = { width: 1400, height: 1348, bytes: shelfProofPng.length };
+
   if (over >= 0) {
     await writeFile(resolve(process.argv[over + 1]), JSON.stringify(evidence, null, 2) + '\n');
   }
-  console.log('Chromium', evidence.browser, 'passed 6 runs, partial cancellation and one actual PNG download');
+  console.log('Chromium', evidence.browser, 'passed 9 runs: original 6 scenarios plus shared-candidate proof (clear + shelf fallback), partial cancellation and PNG downloads');
 } catch (error) {
   if (log) console.error(log);
   throw error;

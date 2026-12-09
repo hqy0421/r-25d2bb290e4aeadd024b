@@ -40,6 +40,27 @@ export class RunLedger {
     this.event(sample.outcome, slot.key, tag + ' / ' + size, sample.ended);
   }
 
+  // 共享候选的物理取解只记录一条尝试，但挂到所有参与版位上，
+  // 时间轴与成本按 participants 归因，物理次数不重复。
+  attemptShared(sample, slots, groupKey) {
+    const participants = Array.isArray(slots) ? slots.slice() : [slots];
+    this.#attempts.push({
+      ...sample,
+      slot: participants[0],
+      participants,
+      shared: true,
+      sharedKey: groupKey
+    });
+    const tag = sample.responsive ? 'srcset 共同首选' : '共享单档';
+    const size = sample.width ? sample.width + 'w' : '未识别';
+    this.event(
+      sample.outcome,
+      participants.join('+'),
+      tag + ' / ' + size + ' / 一次取图解码 ×' + participants.length,
+      sample.ended
+    );
+  }
+
   finish() {
     if (this.end === null) {
       this.end = this.now();
@@ -70,6 +91,14 @@ export class RunLedger {
 
 export function orderedEvents(ledger) {
   return [...ledger.events].sort((a, b) => a.time - b.time || a.index - b.index);
+}
+
+// 某版位视角下的全部尝试：本版位专属记录，以及它参与的共享物理取解记录。
+export function attemptsForSlot(ledger, key) {
+  return ledger.attempts.filter(sample =>
+    sample.slot === key
+    || (Array.isArray(sample.participants) && sample.participants.includes(key))
+  );
 }
 
 export function frameBoundary(signal) {

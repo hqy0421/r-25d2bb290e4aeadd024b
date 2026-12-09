@@ -5,6 +5,7 @@ import { badge, card, element, expandable, integer, makeTable, ms, size } from '
 import { Waterfall } from './waterfall.mjs';
 import { deliveryBreakdown, envelopeComparison } from './diagnostics.mjs';
 import { trafficView } from './traffic.mjs';
+import { sharingView } from './sharing.mjs';
 
 const phases = {
   waiting: ['排队', 'neutral'],
@@ -33,6 +34,14 @@ export function renderStatus(host, run) {
   host.replaceChildren(fragment);
 }
 
+function wireCell(slot) {
+  if (!slot.shared?.length) return size(slot.wireBytes);
+  const fragment = document.createDocumentFragment();
+  fragment.append(document.createTextNode(size(slot.wireBytes) + ' '));
+  fragment.append(badge('共享 ×' + slot.shared.reduce((n, group) => n + group.participants.length, 0), 'good'));
+  return fragment;
+}
+
 function slotTable(summary) {
   const rows = summary.slots.map(slot => [
     slot.key,
@@ -42,7 +51,7 @@ function slotTable(summary) {
     ms(slot.decodeWait),
     ms(slot.afterResponse),
     ms(slot.commitDelay),
-    size(slot.wireBytes)
+    wireCell(slot)
   ]);
   return makeTable(
     ['版位', '落图档', '尝试', '排队', '成功 decode 等待', '响应结束至解码', '解码至落图', '传输'],
@@ -71,12 +80,17 @@ function pixelTable(summary) {
 }
 
 function transferTable(report) {
+  const sharedLabels = new Map(
+    (report.summary?.sharing ?? [])
+      .filter(group => group.ticketSlot)
+      .map(group => [group.ticketSlot, group.participants.join('+') + ' 共享'])
+  );
   const rows = reconcile(report.resources, report.receipts).map(pair => {
     const r = pair.resource;
     const server = pair.receipt;
     const identity = r ?? server;
     return [
-      identity.slot,
+      sharedLabels.get(identity.slot) ?? identity.slot,
       identity.path.split('/').at(-1),
       String(identity.attempt),
       r?.status || server?.status || '—',
@@ -105,15 +119,16 @@ function eventsTable(ledger) {
 
 function decodeTable(ledger) {
   return makeTable(
-    ['版位', '方式', '实际候选', '固有 CSS 宽', 'decode 等待', '加载事件', '结局'],
+    ['版位', '方式', '实际候选', '固有 CSS 宽', 'decode 等待', '加载事件', '结局', '共享成员'],
     ledger.attempts.map(sample => [
-      sample.slot,
-      sample.responsive ? 'srcset' : '单档',
+      sample.shared ? sample.participants.join('+') : sample.slot,
+      sample.shared ? 'srcset · 共享' : (sample.responsive ? 'srcset' : '单档'),
       sample.currentSrc ? new URL(sample.currentSrc).pathname.split('/').at(-1) : '未取得',
       sample.naturalWidth ?? '—',
       ms(sample.ended - sample.called),
       sample.loadedAt === null ? '未观测' : ms(sample.loadedAt - sample.started),
-      sample.outcome
+      sample.outcome,
+      sample.shared ? sample.participants.join('+') : '—'
     ]), [3, 4, 5]
   );
 }
@@ -135,12 +150,19 @@ export class ResultsView {
     this.clear();
     const summary = report.summary;
     const metrics = element('div', 'metrics');
+    const decodeNote = summary.sharedGroups > 0
+      ? summary.sharedGroups + ' 组候选共享 · 少 ' + summary.avoidedDecodes + ' 次取解'
+      : summary.misses + ' 次未取得图像';
     metrics.append(
       card('首屏落图', ms(summary.firstCommit), '全部必需位已绘入'),
       card('首屏帧边界', ms(summary.firstFrame), '落图后第二次帧回调'),
       card('图像传输', size(summary.transfers), summary.resources + ' 个资源条目'),
-      card('解码尝试', integer(summary.attempts), summary.misses + ' 次未取得图像')
+      card('解码尝试', integer(summary.attempts), decodeNote)
     );
+    if (summary.sharedGroups > 0) {
+      metrics.append(card('共享少传', size(summary.avoidedBytes),
+        summary.sharedGroups + ' 组同候选只取一次'));
+    }
     const chart = element('div', 'chart');
     const lane = longestLane(summary);
     const note = lane ? element('p', 'observation',
@@ -149,8 +171,10 @@ export class ResultsView {
     this.host.append(metrics, element('h3', '', '交付时间轴'), chart);
     if (note) this.host.append(note);
     this.#chart = new Waterfall(chart, report);
+    const sharing = sharingView(report);
     this.host.append(
       expandable('版位成本', slotTable(summary), true),
+      ...(sharing ? [sharing] : []),
       deliveryBreakdown(report),
       envelopeComparison(plan, report.edition),
       expandable('源像素与画布', pixelTable(summary)),

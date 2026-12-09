@@ -5,6 +5,9 @@ function interval(slot, kind, start, end, text) {
 
 export function waterfallRows(report) {
   const { ledger, edition, resources } = report;
+  const sharingByName = new Map(
+    (report.summary?.sharing ?? []).map(group => [group.currentSrc, group])
+  );
   const rows = [];
   for (const entry of edition.slots) {
     const key = entry.key;
@@ -13,19 +16,35 @@ export function waterfallRows(report) {
     if (queue && queue.admitted !== null) {
       pieces.push(interval(key, 'queue', queue.queued, queue.admitted, '排队'));
     }
-    for (const resource of resources.filter(row => row.slot === key)) {
+    for (const resource of resources.filter(row =>
+      row.slot === key
+      || (sharingByName.has(row.name) && sharingByName.get(row.name).participants.includes(key))
+    )) {
+      const shared = sharingByName.get(resource.name);
+      const prefix = shared && shared.participants.includes(key) ? '共享 · ' : '';
       const start = resource.start - ledger.start;
       const end = resource.end - ledger.start;
       const first = resource.firstByte - ledger.start;
       const byteTime = resource.firstByte > 0 ? Math.min(end, Math.max(first, start)) : start;
-      pieces.push(interval(key, 'latency', start, byteTime, resource.path));
-      pieces.push(interval(key, 'transfer', byteTime, end, resource.encoded + ' B'));
+      pieces.push(interval(key, 'latency', start, byteTime, prefix + resource.path));
+      pieces.push(interval(key, 'transfer', byteTime, end, prefix + resource.encoded + ' B'));
     }
-    for (const sample of ledger.attempts.filter(row => row.slot === key)) {
+    const slotSamples = ledger.attempts.filter(row =>
+      row.slot === key
+      || (Array.isArray(row.participants) && row.participants.includes(key))
+    );
+    for (const sample of slotSamples) {
       const start = sample.called - ledger.start;
       const end = sample.ended - ledger.start;
       const kind = sample.outcome === 'decoded' ? 'decode' : 'miss';
-      const title = sample.responsive ? '宽度描述符' : '补取 #' + sample.attempt;
+      let title;
+      if (sample.shared) {
+        title = '共享解码 ×' + (sample.participants?.length ?? 1);
+      } else if (sample.responsive) {
+        title = '宽度描述符';
+      } else {
+        title = '补取 #' + sample.attempt;
+      }
       pieces.push(interval(key, kind, start, end, title));
     }
     if (entry.committedAt !== null) {

@@ -1,10 +1,18 @@
 import { paperPixels, proofSources } from './paper.mjs';
 
+// 留样切格：所有必需位，以及与某个必需位同图景的伴生格
+// （同景校样的“整幅”与“同景小样”因此会同时进入画布和 PNG，
+// 即使二者最终选中的档位相同、取图已共享）。
+export function proofSlots(plan) {
+  const requiredScenes = new Set(plan.slots.filter(slot => slot.required).map(slot => slot.scene));
+  return plan.slots.filter(slot => slot.required || requiredScenes.has(slot.scene));
+}
+
 export function proofGeometry(plan) {
   const scale = plan.density;
   const width = Math.round(plan.width * scale);
   const height = Math.round(plan.height * scale);
-  const cuts = plan.slots.filter(slot => slot.required).map(slot => {
+  const cuts = proofSlots(plan).map(slot => {
     const left = Math.round(slot.x * scale);
     const top = Math.round(slot.y * scale);
     return {

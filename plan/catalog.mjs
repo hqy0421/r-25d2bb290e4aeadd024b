@@ -73,3 +73,12 @@ export function rescueOrder(variants, target, tried) {
   smaller.sort((a, b) => b.width - a.width);
   return [...enough, ...smaller];
 }
+
+// 与浏览器为 sizes=<cssWidth>px、宽度描述符和当前 DPR 选择候选的阈值一致：
+// 取宽度不小于 cssWidth * density 的最小档；没有则用最大档。
+// 各版位用各自的 CSS 宽，因此主图与小样档位不同时不会被归到同一候选。
+export function chooseResponsiveVariant(variants, cssWidth, density = 1) {
+  const scale = Math.min(3, Math.max(1, Number(density) || 1));
+  const needed = Math.ceil(cssWidth * scale);
+  return variants.find(variant => variant.width >= needed) ?? variants[variants.length - 1];
+}

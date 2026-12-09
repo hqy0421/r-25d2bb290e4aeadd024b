@@ -53,13 +53,14 @@ function addDelivery(bucket, pair) {
   }
 }
 
-function byScene(pairs) {
+function byScene(pairs, sharedLabels) {
   const scenes = new Map();
   for (const pair of pairs) {
     const route = pair.receipt?.path ?? pair.resource.path;
     const scene = route.split('/').at(-1).split('-')[0];
+    const rawSlot = pair.resource?.slot ?? pair.receipt.slot;
+    const key = sharedLabels.get(rawSlot) ?? rawSlot;
     const bySlot = scenes.get(scene) ?? new Map();
-    const key = pair.resource?.slot ?? pair.receipt.slot;
     if (!bySlot.has(key)) bySlot.set(key, group(key));
     addDelivery(bySlot.get(key), pair);
     scenes.set(scene, bySlot);
@@ -76,6 +77,11 @@ export function transferBreakdown(report) {
     .filter(Boolean);
   const chosen = new Set(sources);
   const pairs = reconcile(report.resources, report.receipts);
+  const sharedLabels = new Map(
+    (report.summary?.sharing ?? [])
+      .filter(group => group.ticketSlot)
+      .map(group => [group.ticketSlot, group.participants.join('+') + ' · 共享'])
+  );
   const groups = new Map();
   for (const pair of pairs) {
     const kind = trafficClass(pair, chosen);
@@ -86,7 +92,7 @@ export function transferBreakdown(report) {
   const fromOriginOnly = pairs.filter(pair => !pair.resource).length;
   return {
     classes: Array.from(groups.values(), settleGroup),
-    scenes: byScene(pairs),
+    scenes: byScene(pairs, sharedLabels),
     matched,
     fromOriginOnly,
     fromBrowserOnly: pairs.length - matched - fromOriginOnly
